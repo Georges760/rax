@@ -613,11 +613,14 @@ impl Nvic {
     }
 
     /// Whether an interrupt is both pending and enabled.
+    #[inline]
     pub fn any_pending_enabled(&self) -> bool {
+        // without a branch per word: checked before every instruction
         self.pending
             .iter()
             .zip(&self.enabled)
-            .any(|(&pending, &enabled)| pending & enabled != 0)
+            .fold(0, |any, (&pending, &enabled)| any | (pending & enabled))
+            != 0
     }
 
     /// The interrupts both pending and enabled, in increasing order.

@@ -601,7 +601,7 @@ impl ArmCpu for CortexMCpu {
             return Ok(exit);
         }
 
-        if self.breakpoints.contains(&u64::from(self.pc)) {
+        if !self.breakpoints.is_empty() && self.breakpoints.contains(&u64::from(self.pc)) {
             return Ok(CpuExit::Breakpoint(self.pc));
         }
 
