@@ -467,13 +467,25 @@ impl CortexMCpu {
         if self.systick.is_pending() {
             self.scb.set_systick_pending(true);
         }
+        let Some(exception) = self.exception_to_take() else {
+            return Ok(None);
+        };
+        self.take_pending(exception)
+    }
+
+    /// The pending exception taken before the next instruction: the one of
+    /// highest priority that can preempt, SysTick's interrupt pending from
+    /// the moment the timer raises it; none when none can.
+    pub(super) fn exception_to_take(&self) -> Option<u16> {
+        use super::exception::number;
+        let systick = self.scb.is_systick_pending() || self.systick.is_pending();
         // nothing pending: the common case, checked before each instruction
         if !self.scb.is_nmi_pending()
             && !self.scb.is_pendsv_pending()
-            && !self.scb.is_systick_pending()
+            && !systick
             && !self.nvic.any_pending_enabled()
         {
-            return Ok(None);
+            return None;
         }
         let current = self.execution_priority();
         let mut best: Option<(i32, u16)> = None;
@@ -493,7 +505,7 @@ impl CortexMCpu {
                 i32::from(self.nvic.get_exception_priority(number::PEND_SV)),
             );
         }
-        if self.scb.is_systick_pending() {
+        if systick {
             consider(
                 number::SYS_TICK,
                 i32::from(self.nvic.get_exception_priority(number::SYS_TICK)),
@@ -505,9 +517,12 @@ impl CortexMCpu {
                 i32::from(self.nvic.get_exception_priority(irq + 16)),
             );
         }
-        let Some((_, exception)) = best else {
-            return Ok(None);
-        };
+        best.map(|(_, exception)| exception)
+    }
+
+    /// Takes the exception that `exception_to_take` chose.
+    fn take_pending(&mut self, exception: u16) -> Result<Option<CpuExit>, ArmError> {
+        use super::exception::number;
         let taken = match exception {
             number::NMI => {
                 self.scb.set_nmi_pending(false);

@@ -213,3 +213,19 @@ fn the_run_stops_at_the_places_asked() {
     cpu.set_fast_stops(&[]);
     assert!(cpu.run_fast(100) > 0);
 }
+
+#[test]
+fn an_interrupt_pending_under_primask_leaves_the_loop_running() {
+    let setup = |cpu: &mut CortexMCpu| {
+        cpu.primask = true;
+        cpu.nvic_mut().enable(3);
+        cpu.nvic_mut().set_pending(3);
+    };
+    let fast = agree(&LOOP, 200, setup);
+    assert!(fast > 150, "{fast} steps in the fast loop");
+    // without PRIMASK it would be taken: nothing runs in the loop
+    let mut cpu = m7(&LOOP);
+    cpu.nvic_mut().enable(3);
+    cpu.nvic_mut().set_pending(3);
+    assert_eq!(cpu.run_fast(10), 0);
+}
