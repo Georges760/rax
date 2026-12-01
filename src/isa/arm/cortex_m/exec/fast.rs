@@ -150,7 +150,8 @@ impl CortexMCpu {
     /// Runs at most `limit` instructions in the fast loop (see the module),
     /// and returns how many ran: fewer when an instruction must run with
     /// `step`, when the run reaches an address of
-    /// [`CortexMCpu::set_fast_stops`], or when SysTick will raise its
+    /// [`CortexMCpu::set_fast_stops`] (other than the one it starts from),
+    /// or when SysTick will raise its
     /// interrupt at the last of them; none while the core sleeps or is
     /// halted, has an exception to look at, or has breakpoints. The state
     /// after the run is the one as many calls of `step` give.
@@ -179,7 +180,8 @@ impl CortexMCpu {
         let mut ran = 0;
         while ran < limit {
             let address = self.pc;
-            if !self.fast_stops.is_empty() && self.fast_stops.contains(&address) {
+            // a stop is a place the run reaches, not the one it starts from
+            if ran > 0 && !self.fast_stops.is_empty() && self.fast_stops.contains(&address) {
                 break;
             }
             let index = (address as usize >> 1) & (ENTRIES - 1);

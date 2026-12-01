@@ -206,12 +206,15 @@ fn a_write_from_elsewhere_forgets_the_code_there() {
 
 #[test]
 fn the_run_stops_at_the_places_asked() {
+    // the loop branches back to its `add.w`, at CODE + 10
     let mut cpu = m7(&LOOP);
-    cpu.set_fast_stops(&[CODE + 8]);
-    assert_eq!(cpu.run_fast(100), 4, "before the loop's first instruction");
-    assert_eq!(cpu.run_fast(100), 0);
+    cpu.set_fast_stops(&[CODE + 10]);
+    assert_eq!(cpu.run_fast(100), 5, "up to the `add.w`");
+    // from there, up to its next pass there: nine instructions a pass
+    assert_eq!(cpu.run_fast(100), 9);
+    assert_eq!(cpu.pc, CODE + 10);
     cpu.set_fast_stops(&[]);
-    assert!(cpu.run_fast(100) > 0);
+    assert!(cpu.run_fast(100) > 9);
 }
 
 #[test]
