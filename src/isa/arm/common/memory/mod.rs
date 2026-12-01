@@ -242,6 +242,24 @@ pub trait ArmMemory: Send + Sync + Debug {
     /// Write bytes to memory.
     fn write(&mut self, addr: u64, data: &[u8]) -> MemResult<()>;
 
+    /// Reads as [`ArmMemory::read`] when the access only reads memory, with
+    /// no other effect (no device register, no fault); returns `false`,
+    /// having read nothing, for any other access. A faster path of an
+    /// interpreter uses it, and takes the full path when it returns `false`.
+    fn read_plain(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let _ = (addr, buf);
+        false
+    }
+
+    /// Writes as [`ArmMemory::write`] when the access only writes memory,
+    /// with no other effect (no device register, no programming of a
+    /// non-volatile memory, no fault); returns `false`, having written
+    /// nothing, for any other access.
+    fn write_plain(&mut self, addr: u64, data: &[u8]) -> bool {
+        let _ = (addr, data);
+        false
+    }
+
     // =========================================================================
     // Typed Access with Alignment
     // =========================================================================
@@ -771,6 +789,14 @@ impl ArmMemory for FlatMemory {
         let offset = self.translate(addr, data.len())?;
         self.data[offset..offset + data.len()].copy_from_slice(data);
         Ok(())
+    }
+
+    fn read_plain(&self, addr: u64, buf: &mut [u8]) -> bool {
+        self.read(addr, buf).is_ok()
+    }
+
+    fn write_plain(&mut self, addr: u64, data: &[u8]) -> bool {
+        self.write(addr, data).is_ok()
     }
 
     fn mark_exclusive(&mut self, addr: u64, size: u8) {

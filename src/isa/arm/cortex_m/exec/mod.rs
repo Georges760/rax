@@ -16,6 +16,7 @@
 mod alu;
 mod control;
 mod dp;
+pub(super) mod fast;
 pub(super) mod fp;
 mod fp_data;
 mod ldst;
@@ -380,6 +381,10 @@ impl CortexMCpu {
     /// instruction).
     pub(super) fn bx_write_pc(&mut self, address: u32) -> Result<(), Fault> {
         if !self.thread_mode && address >> 28 == 0xF {
+            if self.fast {
+                // for `step`
+                return Err(Fault::InvalidState);
+            }
             self.it_rewritten = true;
             return self.exception_return(address);
         }
@@ -412,6 +417,22 @@ impl CortexMCpu {
     }
 
     fn load(&mut self, address: u32, size: u32) -> Result<u32, Fault> {
+        if self.fast {
+            // plain memory only, the rest for `step`
+            let mut b = [0u8; 4];
+            return if !self.is_ppb(address)
+                && self
+                    .memory
+                    .read_plain(u64::from(address), &mut b[..size as usize])
+            {
+                Ok(u32::from_le_bytes(b))
+            } else {
+                Err(Fault::Bus {
+                    address,
+                    access: AccessType::Read,
+                })
+            };
+        }
         if self.is_ppb(address) {
             return Ok(self.ppb_load(address, size));
         }
@@ -426,6 +447,23 @@ impl CortexMCpu {
     }
 
     fn store(&mut self, address: u32, size: u32, value: u32) -> Result<(), Fault> {
+        if self.fast {
+            // plain memory only, the rest for `step`
+            if self.is_ppb(address)
+                || !self
+                    .memory
+                    .write_plain(u64::from(address), &value.to_le_bytes()[..size as usize])
+            {
+                return Err(Fault::Bus {
+                    address,
+                    access: AccessType::Write,
+                });
+            }
+            if self.decoded.written(address, size) {
+                self.code_changed = true;
+            }
+            return Ok(());
+        }
         if self.is_ppb(address) {
             self.ppb_store(address, size, value);
             return Ok(());
@@ -435,7 +473,9 @@ impl CortexMCpu {
             .map_err(|_| Fault::Bus {
                 address,
                 access: AccessType::Write,
-            })
+            })?;
+        self.decoded.written(address, size);
+        Ok(())
     }
 
     fn check_aligned(address: u32, size: u32) -> Result<(), Fault> {
