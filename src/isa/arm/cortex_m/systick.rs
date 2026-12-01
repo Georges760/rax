@@ -111,6 +111,7 @@ impl SysTick {
     }
 
     /// Check if timer is enabled.
+    #[inline]
     pub fn is_enabled(&self) -> bool {
         self.csr & csr::ENABLE != 0
     }
@@ -149,11 +150,16 @@ impl SysTick {
     /// Advance the timer by the specified number of processor clock cycles.
     ///
     /// Returns true if the timer underflowed (and potentially generated an interrupt).
+    #[inline]
     pub fn tick(&mut self, processor_cycles: u64) -> bool {
         if !self.is_enabled() || self.rvr == 0 {
             return false;
         }
+        self.count(processor_cycles)
+    }
 
+    /// [`SysTick::tick`] of an enabled timer.
+    fn count(&mut self, processor_cycles: u64) -> bool {
         // Convert processor cycles to timer ticks
         let timer_ticks = if self.uses_processor_clock() {
             processor_cycles
