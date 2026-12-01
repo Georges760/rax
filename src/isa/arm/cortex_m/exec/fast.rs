@@ -50,6 +50,8 @@ struct Entry {
     op: Op,
     /// 32 bits.
     wide: bool,
+    /// Its encoding, for its handler in an IT block.
+    insn: u32,
 }
 
 /// The key of an empty slot: no instruction's, and its op is `Stop`.
@@ -61,8 +63,10 @@ pub(in crate::isa::arm::cortex_m) struct Decoded {
     /// By slot, the key of the instruction there: its address, with bit 0
     /// set for 32 bits...
     keys: Vec<u32>,
-    /// ...and the instruction.
+    /// ...the instruction...
     ops: Vec<Op>,
+    /// ...and its encoding, for an op in an IT block.
+    insns: Vec<u32>,
     pages: Vec<u64>,
 }
 
@@ -71,6 +75,7 @@ impl Decoded {
         if self.keys.is_empty() {
             self.keys = vec![EMPTY; ENTRIES];
             self.ops = vec![Op::Stop; ENTRIES];
+            self.insns = vec![0; ENTRIES];
             self.pages = vec![0; PAGE_WORDS];
         }
     }
@@ -201,9 +206,10 @@ impl CortexMCpu {
             let (op, wide) = if key ^ address < 2 {
                 (self.decoded.ops[slot], key & 1 != 0)
             } else {
-                let entry = self.decode(address, true);
+                let entry = self.decode(address);
                 self.decoded.keys[slot] = entry.address | u32::from(entry.wide);
                 self.decoded.ops[slot] = entry.op;
+                self.decoded.insns[slot] = entry.insn;
                 (entry.op, entry.wide)
             };
             if let Op::Stop = op {
@@ -215,17 +221,9 @@ impl CortexMCpu {
             let done = match op {
                 Op::Handler { insn, saved } => self.run_handler(insn, wide, saved, in_it),
                 op if !in_it => self.run_op(op).is_ok(),
-                _ => {
-                    // in an IT block: the encoding, for the handler
-                    match self.decode(address, false) {
-                        Entry {
-                            op: Op::Handler { insn, saved },
-                            wide,
-                            ..
-                        } => self.run_handler(insn, wide, saved, in_it),
-                        _ => false,
-                    }
-                }
+                // in an IT block: the encoding, for the handler (an op
+                // never loads the PC)
+                _ => self.run_handler(self.decoded.insns[slot], wide, false, in_it),
             };
             if !done {
                 // undone: `step` runs it
@@ -310,12 +308,13 @@ impl CortexMCpu {
     }
 
     /// The instruction at `address`, read from plain memory: pre-decoded if
-    /// it can be and `predecode`, else its encoding.
-    fn decode(&mut self, address: u32, predecode: bool) -> Entry {
+    /// it can be, else its encoding.
+    fn decode(&mut self, address: u32) -> Entry {
         let stop = Entry {
             address,
             op: Op::Stop,
             wide: false,
+            insn: 0,
         };
         let mut hw = [0u8; 4];
         if !self.memory.read_plain(u64::from(address), &mut hw[..2]) {
@@ -339,12 +338,16 @@ impl CortexMCpu {
         let op = match kind(hw1, hw2) {
             Kind::Stop => Op::Stop,
             Kind::Saved => Op::Handler { insn, saved: true },
-            Kind::Run => predecode
-                .then(|| self.predecode(address, hw1, hw2, wide))
-                .flatten()
+            Kind::Run => self
+                .predecode(address, hw1, hw2, wide)
                 .unwrap_or(Op::Handler { insn, saved: false }),
         };
-        Entry { address, op, wide }
+        Entry {
+            address,
+            op,
+            wide,
+            insn,
+        }
     }
 }
 
