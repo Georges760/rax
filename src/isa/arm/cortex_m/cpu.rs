@@ -17,6 +17,7 @@ use crate::isa::arm::common::memory::{ArmMemory, FlatMemory, MemoryError, Standa
 
 use super::exception::number;
 use super::exec::Fault;
+use super::exec::fast::Decoded;
 use super::nvic::Nvic;
 use super::ppb::{M7_MVFR, Ppb};
 use super::scb::{CortexMVariant, Scb, cfsr, hfsr};
@@ -104,7 +105,7 @@ pub struct CortexMCpu {
     /// Cycle count.
     pub(super) cycle_count: u64,
     /// Breakpoints.
-    breakpoints: HashSet<u64>,
+    pub(super) breakpoints: HashSet<u64>,
     /// Watchpoints (address, size, kind).
     watchpoints: Vec<(u64, usize, WatchpointKind)>,
     /// Halted state.
@@ -122,6 +123,15 @@ pub struct CortexMCpu {
     /// Set when the executing instruction wrote ITSTATE itself (IT, an
     /// exception return), so it does not advance.
     pub(super) it_rewritten: bool,
+    /// The fast loop runs (`run_fast`): an access other than to plain memory,
+    /// or an exception return, stops the instruction for `step`.
+    pub(super) fast: bool,
+    /// The instruction running in the fast loop wrote cached code.
+    pub(super) code_changed: bool,
+    /// The decoded instructions of the fast loop.
+    pub(super) decoded: Decoded,
+    /// Where the fast loop stops.
+    pub(super) fast_stops: Vec<u32>,
 
     /// ARM features.
     features: ArmFeatures,
@@ -246,6 +256,10 @@ impl CortexMCpu {
             event_register: false,
             insn_addr: 0,
             it_rewritten: false,
+            fast: false,
+            code_changed: false,
+            decoded: Decoded::default(),
+            fast_stops: Vec::new(),
             features,
             version,
         }
