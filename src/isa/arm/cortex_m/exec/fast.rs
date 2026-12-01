@@ -264,13 +264,11 @@ impl CortexMCpu {
         self.decoded.forget();
     }
 
-    /// Whether an exception may be waiting: then `step` looks at it.
+    /// Whether an exception would be taken before the next instruction:
+    /// then `step` takes it. One pending but masked leaves the loop running,
+    /// nothing in it changing the masks or the priorities.
     fn exception_waiting(&self) -> bool {
-        self.systick().is_pending()
-            || self.scb().is_nmi_pending()
-            || self.scb().is_pendsv_pending()
-            || self.scb().is_systick_pending()
-            || self.nvic().any_pending_enabled()
+        self.exception_to_take().is_some()
     }
 
     /// The encoding at `address`, read from plain memory, and its kind.
