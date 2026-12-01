@@ -96,9 +96,15 @@ impl CortexMCpu {
     /// `ExecutionPriority()` (B1.5.4).
     pub(super) fn execution_priority(&self) -> i32 {
         let mut highest = 256;
-        for exception in 2..512u16 {
-            if self.is_active(exception) {
-                highest = highest.min(self.group_priority(self.exception_priority(exception)));
+        // the active exceptions, by the bits set (exception 0 is never active)
+        for (word, &bits) in self.active.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let exception = (64 * word as u32 + bits.trailing_zeros()) as u16;
+                bits &= bits - 1;
+                if exception >= 2 {
+                    highest = highest.min(self.group_priority(self.exception_priority(exception)));
+                }
             }
         }
         let mut boosted = 256;
