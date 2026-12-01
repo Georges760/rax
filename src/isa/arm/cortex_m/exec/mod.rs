@@ -21,6 +21,7 @@ pub(super) mod fp;
 mod fp_data;
 mod ldst;
 mod mul;
+mod ops;
 mod thumb16;
 
 use super::cpu::CortexMCpu;

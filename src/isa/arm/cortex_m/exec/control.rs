@@ -229,7 +229,7 @@ impl CortexMCpu {
 }
 
 /// B T4 / BL offset: `S:I1:I2:imm10:imm11:'0'` with `I = NOT(J XOR S)`.
-fn branch_offset24(insn: u32) -> u32 {
+pub(super) fn branch_offset24(insn: u32) -> u32 {
     let hw1 = insn >> 16;
     let s = (hw1 >> 10) & 1;
     let j1 = (insn >> 13) & 1;

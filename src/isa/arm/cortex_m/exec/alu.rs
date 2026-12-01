@@ -38,6 +38,7 @@ pub(crate) fn decode_imm_shift(ty: u32, imm5: u32) -> (Shift, u32) {
 
 /// `Shift_C(value, type, amount, carry_in)` for any `amount`, including
 /// register-controlled amounts up to 255.
+#[inline]
 pub(crate) fn shift_c(value: u32, shift: Shift, amount: u32, carry_in: bool) -> (u32, bool) {
     if amount == 0 {
         return (value, carry_in);
@@ -57,12 +58,14 @@ pub(crate) fn shift(value: u32, shift: Shift, amount: u32, carry_in: bool) -> u3
 }
 
 /// `LSL_C(x, n)`, `n > 0`.
+#[inline]
 fn lsl_c(x: u32, n: u32) -> (u32, bool) {
     let extended = u64::from(x) << n.min(33);
     (extended as u32, (extended >> 32) & 1 != 0)
 }
 
 /// `LSR_C(x, n)`, `n > 0`.
+#[inline]
 fn lsr_c(x: u32, n: u32) -> (u32, bool) {
     if n > 32 {
         return (0, false);
@@ -72,6 +75,7 @@ fn lsr_c(x: u32, n: u32) -> (u32, bool) {
 }
 
 /// `ASR_C(x, n)`, `n > 0`.
+#[inline]
 fn asr_c(x: u32, n: u32) -> (u32, bool) {
     let n = n.min(32);
     let extended = i64::from(x as i32);
@@ -79,12 +83,14 @@ fn asr_c(x: u32, n: u32) -> (u32, bool) {
 }
 
 /// `ROR_C(x, n)`, `n > 0`: the carry is bit 31 of the result.
+#[inline]
 pub(crate) fn ror_c(x: u32, n: u32) -> (u32, bool) {
     let result = x.rotate_right(n % 32);
     (result, result >> 31 != 0)
 }
 
 /// `AddWithCarry(x, y, carry_in)` → (result, carry_out, overflow).
+#[inline]
 pub(crate) fn add_with_carry(x: u32, y: u32, carry_in: bool) -> (u32, bool, bool) {
     let unsigned_sum = u64::from(x) + u64::from(y) + u64::from(carry_in);
     let signed_sum = i64::from(x as i32) + i64::from(y as i32) + i64::from(carry_in);
