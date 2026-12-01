@@ -2,7 +2,8 @@
 //! other, doing once for the whole run the work that `step` does before each
 //! one (looking for an exception to take, counting SysTick, saving the
 //! registers, fetching and splitting the encoding), and finding the
-//! instructions in a cache of the decoded encodings.
+//! instructions in a cache of decoded instructions: the common forms
+//! pre-decoded (`ops`), the others as their encodings for the handlers.
 //!
 //! It runs an instruction only where the result is the one `step` gives:
 //! the instructions that change what can interrupt the core or wait for it
@@ -11,15 +12,18 @@
 //! before them; an instruction whose access is not to plain memory (a device,
 //! the Private Peripheral Bus), which faults, or which returns from an
 //! exception is undone (its registers as before it) and stops the run. The
-//! caller then runs that instruction with `step`.
+//! caller then runs that instruction with `step`. An access is refused
+//! before the instruction writes a register, except in the loads of the PC,
+//! for which the registers are saved first.
 //!
-//! The cache holds the encodings read from plain memory. A write to a 4 KiB
-//! page holding cached encodings, by the core or reported by the caller
+//! The cache holds the instructions read from plain memory. A write to a 4 KiB
+//! page holding cached instructions, by the core or reported by the caller
 //! ([`CortexMCpu::note_write`]), empties it; a write by the instruction
 //! running also ends the run after it, the next instructions perhaps being
 //! new ones.
 
 use super::super::cpu::CortexMCpu;
+use super::ops::Op;
 use super::{XPSR_IT_MASK, XPSR_T};
 use crate::isa::arm::common::cpu::CpuExit;
 
@@ -31,42 +35,42 @@ const PAGE_WORDS: usize = 1 << (32 - PAGE_SHIFT - 6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// 16 or 32 bits, with no memory access.
-    Narrow,
-    Wide,
-    /// 16 or 32 bits, with memory accesses: the registers are saved before
-    /// it, an access refused leaving it partly done.
-    NarrowMemory,
-    WideMemory,
+    /// Runs in the fast loop.
+    Run,
+    /// Loads the PC: the registers are saved before it.
+    Saved,
     /// For `step`.
     Stop,
 }
 
+/// A decoded instruction.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     address: u32,
-    insn: u32,
-    kind: Kind,
+    op: Op,
+    /// 32 bits.
+    wide: bool,
 }
 
-/// No instruction is at an odd address.
-const EMPTY: Entry = Entry {
-    address: 1,
-    insn: 0,
-    kind: Kind::Stop,
-};
+/// The key of an empty slot: no instruction's, and its op is `Stop`.
+const EMPTY: u32 = u32::MAX;
 
-/// The decoded encodings, and the pages they come from.
+/// The decoded instructions, and the pages they come from.
 #[derive(Clone, Debug, Default)]
 pub(in crate::isa::arm::cortex_m) struct Decoded {
-    entries: Vec<Entry>,
+    /// By slot, the key of the instruction there: its address, with bit 0
+    /// set for 32 bits...
+    keys: Vec<u32>,
+    /// ...and the instruction.
+    ops: Vec<Op>,
     pages: Vec<u64>,
 }
 
 impl Decoded {
     fn ensure(&mut self) {
-        if self.entries.is_empty() {
-            self.entries = vec![EMPTY; ENTRIES];
+        if self.keys.is_empty() {
+            self.keys = vec![EMPTY; ENTRIES];
+            self.ops = vec![Op::Stop; ENTRIES];
             self.pages = vec![0; PAGE_WORDS];
         }
     }
@@ -96,7 +100,8 @@ impl Decoded {
     }
 
     pub(in crate::isa::arm::cortex_m) fn forget(&mut self) {
-        self.entries.fill(EMPTY);
+        self.keys.fill(EMPTY);
+        self.ops.fill(Op::Stop);
         self.pages.fill(0);
     }
 }
@@ -109,13 +114,13 @@ fn kind(hw1: u16, hw2: u16) -> Kind {
             || hw1 & 0xFE00 == 0xDE00 // UDF, SVC
             || hw1 & 0xFF00 == 0xBE00 // BKPT
             || (hw1 & 0xFF0F == 0xBF00 && (hw1 >> 4) & 0xF >= 2); // WFE, WFI, SEV
-        let memory = (0x4800..0xA000).contains(&hw1) // loads and stores
-            || hw1 & 0xF600 == 0xB400 // PUSH, POP
-            || hw1 & 0xF000 == 0xC000; // LDM, STM
-        return match (stop, memory) {
-            (true, _) => Kind::Stop,
-            (false, true) => Kind::NarrowMemory,
-            (false, false) => Kind::Narrow,
+        return if stop {
+            Kind::Stop
+        } else if hw1 & 0xFF00 == 0xBD00 {
+            // POP with the PC
+            Kind::Saved
+        } else {
+            Kind::Run
         };
     }
     // the coprocessor and Floating-point instructions
@@ -135,15 +140,18 @@ fn kind(hw1: u16, hw2: u16) -> Kind {
             || (hw1 & 0xFFF0 == 0xE8D0 && (hw2 >> 4) & 0xF >= 4);
         return if exclusive {
             Kind::Stop
+        } else if hw1 & 0xFE50 == 0xE810 && hw2 & 0x8000 != 0 {
+            // LDM with the PC
+            Kind::Saved
         } else {
-            Kind::WideMemory
+            Kind::Run
         };
     }
-    // the single loads and stores, and the memory hints
-    if hw1 & 0xFE00 == 0xF800 {
-        return Kind::WideMemory;
+    // the single loads and stores, and the memory hints: a load to the PC
+    if hw1 & 0xFE10 == 0xF810 && hw2 >> 12 == 0xF {
+        return Kind::Saved;
     }
-    Kind::Wide
+    Kind::Run
 }
 
 impl CortexMCpu {
@@ -184,51 +192,45 @@ impl CortexMCpu {
             if ran > 0 && !self.fast_stops.is_empty() && self.fast_stops.contains(&address) {
                 break;
             }
-            let index = (address as usize >> 1) & (ENTRIES - 1);
-            let mut entry = self.decoded.entries[index];
-            if entry.address != address {
-                entry = self.decode(address);
-                self.decoded.entries[index] = entry;
+            // a branch to an even address: `step` takes the fault
+            if self.xpsr & XPSR_T == 0 {
+                break;
             }
-            let (wide, memory) = match entry.kind {
-                Kind::Narrow => (false, false),
-                Kind::Wide => (true, false),
-                Kind::NarrowMemory => (false, true),
-                Kind::WideMemory => (true, true),
-                Kind::Stop => break,
+            let slot = (address as usize >> 1) & (ENTRIES - 1);
+            let key = self.decoded.keys[slot];
+            let (op, wide) = if key ^ address < 2 {
+                (self.decoded.ops[slot], key & 1 != 0)
+            } else {
+                let entry = self.decode(address, true);
+                self.decoded.keys[slot] = entry.address | u32::from(entry.wide);
+                self.decoded.ops[slot] = entry.op;
+                (entry.op, entry.wide)
             };
-            let saved =
-                memory.then_some((self.regs, self.sp_main, self.sp_process, self.lr, self.xpsr));
-            // outside an IT block (most of the time) ITAdvance changes nothing
+            if let Op::Stop = op {
+                break;
+            }
             let in_it = self.xpsr & XPSR_IT_MASK != 0;
             self.insn_addr = address;
             self.pc = address.wrapping_add(if wide { 4 } else { 2 });
-            self.it_rewritten = false;
-            let skipped = in_it && {
-                let it = self.it_state();
-                it & 0xF != 0 && !self.condition_passed(it >> 4)
+            let done = match op {
+                Op::Handler { insn, saved } => self.run_handler(insn, wide, saved, in_it),
+                op if !in_it => self.run_op(op).is_ok(),
+                _ => {
+                    // in an IT block: the encoding, for the handler
+                    match self.decode(address, false) {
+                        Entry {
+                            op: Op::Handler { insn, saved },
+                            wide,
+                            ..
+                        } => self.run_handler(insn, wide, saved, in_it),
+                        _ => false,
+                    }
+                }
             };
-            let result = if skipped {
-                Ok(CpuExit::Continue)
-            } else if wide {
-                self.execute32(entry.insn)
-            } else {
-                self.execute16(entry.insn as u16)
-            };
-            if !matches!(result, Ok(CpuExit::Continue)) {
+            if !done {
                 // undone: `step` runs it
                 self.pc = address;
-                if let Some((regs, sp_main, sp_process, lr, xpsr)) = saved {
-                    self.regs = regs;
-                    self.sp_main = sp_main;
-                    self.sp_process = sp_process;
-                    self.lr = lr;
-                    self.xpsr = xpsr;
-                }
                 break;
-            }
-            if in_it && !self.it_rewritten {
-                self.it_advance();
             }
             ran += 1;
             if self.code_changed {
@@ -245,6 +247,40 @@ impl CortexMCpu {
             }
         }
         ran
+    }
+
+    /// Runs the instruction at `insn_addr` with its handler, PC at the next
+    /// one; whether it ran, else it is undone but for PC.
+    #[inline(always)]
+    pub(super) fn run_handler(&mut self, insn: u32, wide: bool, saved: bool, in_it: bool) -> bool {
+        let saved = saved.then_some((self.regs, self.sp_main, self.sp_process, self.lr, self.xpsr));
+        self.it_rewritten = false;
+        let skipped = in_it && {
+            let it = self.it_state();
+            it & 0xF != 0 && !self.condition_passed(it >> 4)
+        };
+        let result = if skipped {
+            Ok(CpuExit::Continue)
+        } else if wide {
+            self.execute32(insn)
+        } else {
+            self.execute16(insn as u16)
+        };
+        if !matches!(result, Ok(CpuExit::Continue)) {
+            if let Some((regs, sp_main, sp_process, lr, xpsr)) = saved {
+                self.regs = regs;
+                self.sp_main = sp_main;
+                self.sp_process = sp_process;
+                self.lr = lr;
+                self.xpsr = xpsr;
+            }
+            return false;
+        }
+        // outside an IT block (most of the time) ITAdvance changes nothing
+        if in_it && !self.it_rewritten {
+            self.it_advance();
+        }
+        true
     }
 
     /// The addresses at which [`CortexMCpu::run_fast`] stops, before the
@@ -273,39 +309,42 @@ impl CortexMCpu {
         self.exception_to_take().is_some()
     }
 
-    /// The encoding at `address`, read from plain memory, and its kind.
-    fn decode(&mut self, address: u32) -> Entry {
+    /// The instruction at `address`, read from plain memory: pre-decoded if
+    /// it can be and `predecode`, else its encoding.
+    fn decode(&mut self, address: u32, predecode: bool) -> Entry {
+        let stop = Entry {
+            address,
+            op: Op::Stop,
+            wide: false,
+        };
         let mut hw = [0u8; 4];
         if !self.memory.read_plain(u64::from(address), &mut hw[..2]) {
-            return Entry {
-                address,
-                insn: 0,
-                kind: Kind::Stop,
-            };
+            return stop;
         }
         let hw1 = u16::from_le_bytes([hw[0], hw[1]]);
         let wide = hw1 >> 11 >= 0b11101;
         if wide && !self.memory.read_plain(u64::from(address) + 2, &mut hw[2..]) {
-            return Entry {
-                address,
-                insn: 0,
-                kind: Kind::Stop,
-            };
+            return stop;
         }
         let hw2 = u16::from_le_bytes([hw[2], hw[3]]);
         self.decoded.mark(address);
         if wide {
             self.decoded.mark(address.wrapping_add(2));
         }
-        Entry {
-            address,
-            insn: if wide {
-                (u32::from(hw1) << 16) | u32::from(hw2)
-            } else {
-                u32::from(hw1)
-            },
-            kind: kind(hw1, hw2),
-        }
+        let insn = if wide {
+            (u32::from(hw1) << 16) | u32::from(hw2)
+        } else {
+            u32::from(hw1)
+        };
+        let op = match kind(hw1, hw2) {
+            Kind::Stop => Op::Stop,
+            Kind::Saved => Op::Handler { insn, saved: true },
+            Kind::Run => predecode
+                .then(|| self.predecode(address, hw1, hw2, wide))
+                .flatten()
+                .unwrap_or(Op::Handler { insn, saved: false }),
+        };
+        Entry { address, op, wide }
     }
 }
 
